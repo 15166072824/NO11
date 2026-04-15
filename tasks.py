@@ -1,57 +1,35 @@
 from celery import shared_task
 from celery.utils.log import get_task_logger
-from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
-from typing import Dict, Any
+from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, Retry
+from typing import Dict, Any, Optional
 import aiohttp
 import asyncio
-import threading
-import time
-from functools import wraps
-from celery_app import celery_app, update_task_status
+from celery_app import (
+    celery_app, 
+    update_task_status, 
+    log_task_event,
+    is_timeout_exception
+)
 from inference_service import inference_service
 from models import ModelType
 from config import settings
 
 logger = get_task_logger(__name__)
 
-class TaskTimeoutError(Exception):
+class NonRetryableError(Exception):
     pass
-
-def timeout_decorator(seconds: int):
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            result = [None]
-            exception = [None]
-            
-            def target():
-                try:
-                    result[0] = func(*args, **kwargs)
-                except Exception as e:
-                    exception[0] = e
-            
-            thread = threading.Thread(target=target)
-            thread.daemon = True
-            thread.start()
-            thread.join(timeout=seconds)
-            
-            if thread.is_alive():
-                raise TaskTimeoutError(f"任务执行超时（限制: {seconds}秒）")
-            
-            if exception[0] is not None:
-                raise exception[0]
-            
-            return result[0]
-        return wrapper
-    return decorator
 
 @shared_task(
     bind=True,
     max_retries=settings.MAX_RETRIES,
     time_limit=settings.TASK_TIMEOUT,
-    soft_time_limit=settings.TASK_TIMEOUT - 30,
+    soft_time_limit=settings.TASK_SOFT_TIMEOUT,
     acks_late=True,
-    reject_on_worker_lost=True
+    reject_on_worker_lost=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=60,
+    retry_jitter=True,
 )
 def execute_inference_task(
     self,
@@ -61,110 +39,137 @@ def execute_inference_task(
     callback_url: str = None
 ) -> Dict[str, Any]:
     task_id = self.request.id
-    logger.info(f"开始执行推理任务: {task_id}, 模型类型: {model_type}")
+    retry_count = self.request.retries
+    
+    log_task_event(
+        task_id,
+        "task_execute_start",
+        {
+            "model_type": model_type,
+            "retry_count": retry_count,
+            "max_retries": settings.MAX_RETRIES,
+            "timeout_seconds": settings.TASK_TIMEOUT
+        }
+    )
+    
+    logger.info(f"[任务 {task_id}] 开始执行，模型类型: {model_type}, 重试次数: {retry_count}")
     
     try:
         model_type_enum = ModelType(model_type)
         
-        @timeout_decorator(settings.TASK_TIMEOUT - 5)
-        def run_inference():
-            return inference_service.infer(
-                model_type_enum,
-                input_data,
-                parameters
-            )
+        logger.info(f"[任务 {task_id}] 开始推理...")
+        result = inference_service.infer(
+            model_type_enum,
+            input_data,
+            parameters
+        )
         
-        result = run_inference()
+        logger.info(f"[任务 {task_id}] 推理完成")
         
         if callback_url:
             try:
                 asyncio.run(send_callback(callback_url, task_id, result, None))
+                logger.info(f"[任务 {task_id}] 回调通知发送成功")
             except Exception as e:
-                logger.warning(f"发送回调失败: {str(e)}")
+                logger.warning(f"[任务 {task_id}] 回调通知发送失败: {str(e)}")
+                log_task_event(
+                    task_id,
+                    "callback_failed",
+                    {"error": str(e)[:200]}
+                )
         
-        logger.info(f"推理任务完成: {task_id}")
+        log_task_event(
+            task_id,
+            "task_execute_success",
+            {"result_type": type(result).__name__}
+        )
+        
         return result
         
-    except SoftTimeLimitExceeded:
-        error_msg = f"任务执行超时（软限制: {settings.TASK_TIMEOUT - 30}秒）"
-        logger.error(f"{error_msg}: {task_id}")
+    except SoftTimeLimitExceeded as e:
+        error_msg = f"任务执行超时（软限制: {settings.TASK_SOFT_TIMEOUT}秒）"
+        logger.error(f"[任务 {task_id}] {error_msg}")
         
-        update_task_status(
+        log_task_event(
             task_id,
-            settings.TASK_STATUS_FAILED,
-            error=error_msg,
-            completed_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-        )
-        
-        if callback_url:
-            try:
-                asyncio.run(send_callback(callback_url, task_id, None, error_msg))
-            except Exception as e:
-                logger.warning(f"发送错误回调失败: {str(e)}")
-        
-        raise SoftTimeLimitExceeded(error_msg)
-        
-    except TimeLimitExceeded:
-        error_msg = f"任务执行超时（硬限制: {settings.TASK_TIMEOUT}秒）"
-        logger.error(f"{error_msg}: {task_id}")
-        
-        update_task_status(
-            task_id,
-            settings.TASK_STATUS_FAILED,
-            error=error_msg,
-            completed_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-        )
-        
-        if callback_url:
-            try:
-                asyncio.run(send_callback(callback_url, task_id, None, error_msg))
-            except Exception as e:
-                logger.warning(f"发送错误回调失败: {str(e)}")
-        
-        raise TimeLimitExceeded(error_msg)
-        
-    except TaskTimeoutError as e:
-        error_msg = str(e)
-        logger.error(f"{error_msg}: {task_id}")
-        
-        update_task_status(
-            task_id,
-            settings.TASK_STATUS_FAILED,
-            error=error_msg,
-            completed_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+            "soft_timeout",
+            {
+                "soft_limit": settings.TASK_SOFT_TIMEOUT,
+                "hard_limit": settings.TASK_TIMEOUT
+            }
         )
         
         if callback_url:
             try:
                 asyncio.run(send_callback(callback_url, task_id, None, error_msg))
             except Exception as callback_error:
-                logger.warning(f"发送错误回调失败: {str(callback_error)}")
+                logger.warning(f"[任务 {task_id}] 错误回调发送失败: {str(callback_error)}")
         
-        if self.request.retries < settings.MAX_RETRIES:
-            raise self.retry(exc=e, countdown=2 ** self.request.retries)
+        raise NonRetryableError(error_msg) from e
         
+    except TimeLimitExceeded as e:
+        error_msg = f"任务执行超时（硬限制: {settings.TASK_TIMEOUT}秒）"
+        logger.error(f"[任务 {task_id}] {error_msg}")
+        
+        log_task_event(
+            task_id,
+            "hard_timeout",
+            {"hard_limit": settings.TASK_TIMEOUT}
+        )
+        
+        if callback_url:
+            try:
+                asyncio.run(send_callback(callback_url, task_id, None, error_msg))
+            except Exception as callback_error:
+                logger.warning(f"[任务 {task_id}] 错误回调发送失败: {str(callback_error)}")
+        
+        raise NonRetryableError(error_msg) from e
+        
+    except NonRetryableError:
         raise
         
     except Exception as e:
         error_msg = str(e)
-        logger.error(f"推理任务执行失败: {task_id}, 错误: {error_msg}")
+        exception_type = type(e).__name__
         
-        update_task_status(
+        logger.error(f"[任务 {task_id}] 执行异常: {exception_type} - {error_msg}")
+        
+        log_task_event(
             task_id,
-            settings.TASK_STATUS_FAILED,
-            error=error_msg,
-            completed_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+            "task_exception",
+            {
+                "exception_type": exception_type,
+                "error_message": error_msg[:500],
+                "retry_count": retry_count
+            }
         )
+        
+        if is_timeout_exception(e):
+            logger.warning(f"[任务 {task_id}] 检测到时类异常，不进行重试")
+            raise NonRetryableError(f"任务执行超时: {error_msg}") from e
+        
+        if retry_count < settings.MAX_RETRIES:
+            retry_delay = 2 ** retry_count
+            logger.info(f"[任务 {task_id}] 准备重试，延迟 {retry_delay} 秒 (第 {retry_count + 1}/{settings.MAX_RETRIES} 次)")
+            
+            log_task_event(
+                task_id,
+                "task_retry",
+                {
+                    "retry_count": retry_count + 1,
+                    "delay_seconds": retry_delay
+                }
+            )
+            
+            raise self.retry(exc=e, countdown=retry_delay)
+        
+        logger.error(f"[任务 {task_id}] 已达到最大重试次数 ({settings.MAX_RETRIES})，任务失败")
         
         if callback_url:
             try:
                 asyncio.run(send_callback(callback_url, task_id, None, error_msg))
             except Exception as callback_error:
-                logger.warning(f"发送错误回调失败: {str(callback_error)}")
-        
-        if self.request.retries < settings.MAX_RETRIES:
-            logger.info(f"任务重试: {task_id}, 重试次数: {self.request.retries + 1}/{settings.MAX_RETRIES}")
-            raise self.retry(exc=e, countdown=2 ** self.request.retries)
+                logger.warning(f"[任务 {task_id}] 错误回调发送失败: {str(callback_error)}")
         
         raise
 
@@ -189,9 +194,15 @@ async def send_callback(
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as response:
                 if response.status != 200:
-                    logger.warning(f"回调请求返回非200状态码: {response.status}")
+                    logger.warning(f"[任务 {task_id}] 回调请求返回非200状态码: {response.status}")
+    except asyncio.TimeoutError:
+        logger.error(f"[任务 {task_id}] 回调请求超时")
+        raise
+    except aiohttp.ClientError as e:
+        logger.error(f"[任务 {task_id}] 回调请求网络错误: {str(e)}")
+        raise
     except Exception as e:
-        logger.error(f"发送回调请求失败: {str(e)}")
+        logger.error(f"[任务 {task_id}] 回调请求失败: {str(e)}")
         raise
 
 def submit_inference_task(
@@ -211,7 +222,7 @@ def submit_inference_task(
             "callback_url": callback_url
         },
         time_limit=settings.TASK_TIMEOUT,
-        soft_time_limit=settings.TASK_TIMEOUT - 30
+        soft_time_limit=settings.TASK_SOFT_TIMEOUT
     )
     
     update_task_status(
@@ -220,7 +231,17 @@ def submit_inference_task(
         model_type=model_type.value,
         input_data=input_data,
         parameters=parameters,
-        timeout_seconds=settings.TASK_TIMEOUT
+        timeout_seconds=settings.TASK_TIMEOUT,
+        callback_url=callback_url
+    )
+    
+    log_task_event(
+        task.id,
+        "task_submitted",
+        {
+            "model_type": model_type.value,
+            "timeout_seconds": settings.TASK_TIMEOUT
+        }
     )
     
     logger.info(f"任务已提交: {task.id}")
